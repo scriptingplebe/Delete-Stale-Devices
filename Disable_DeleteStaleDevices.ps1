@@ -1,192 +1,206 @@
-# Check if  the relevant modules are installed and if not install them
-$modules = @(
-    "Microsoft.Graph.Authentication",
-    "Microsoft.Graph.Identity.DirectoryManagement",
-    "Microsoft.Graph.Identity.SignIns"
-    "WindowsAutoPilotIntune"
-    "LAPS"
-)
-
-foreach ($module in $modules) {
-    if (-not (Get-Module -Name $module -ListAvailable)) {
-        Install-Module -Name $module -Force -AllowClobber
-    }
-
-    Import-Module $module -Force
-}
-
-# Connect to MgGraph 
-Connect-MgGraph `
-    -Scopes "Device.ReadWrite.All", "BitLockerKey.Read.All", "DeviceManagementServiceConfig.ReadWrite.All" `
-    -UseDeviceAuthentication
+# Input bindings are passed in via param block.
+param($Timer)
 
 # Variable to set number of days for device inactivety
-$dt = (Get-Date).AddDays(-365)
+$dt = (Get-Date).AddDays(-180)
 
-Get-MgDevice -All | Where-Object {
+Write-Host "Gathering stale devices"
+
+# Get needed stale device info
+$staledeviceinfo = Get-MgDevice -All | Where-Object {
 	$_.ApproximateLastSignInDateTime -and 
     $_.ApproximateLastSignInDateTime -le $dt
-} | select-object -Property Id, DeviceId, TrustType, AccountEnabled, OperatingSystem, DisplayName, ApproximateLastSignInDateTime | 
-	export-csv DevicesNoActivity_365.csv -NoTypeInformation
+} | select-object -Property Id, DeviceId, TrustType, AccountEnabled, OperatingSystem, DisplayName, ApproximateLastSignInDateTime
 
-# Prompt for user input to continue script
-$Confirmation = Read-Host "Are you sure you want to disable/delete exported devices? (Y/N)"
-if ($Confirmation -ne 'Y' -and $Confirmation -ne 'Yes') {
-	Write-Host "Operation cancelled."
-	Exit
-}
+Write-Host "COMPLETE: Device discovery"
+Write-Host "Devices found: $($staledeviceinfo.Count)"
 
-# Import stale devices CSV
-$Devices = Import-Csv "DevicesNoActivity_365.csv"
-
-# Checks to see if device is in AutoPilot and adds "HasAutoPilot" as a header
 $AutoPilotDevices = Get-AutopilotDevice
 
-foreach ($Device in $Devices) {
+Write-Host "Adding device's AutoPilot info"
+
+# Enrich stale devices with Autopilot information
+foreach ($Device in $staledeviceinfo) {
+
     $AutoPilotMatch = $AutoPilotDevices |
-        Where-Object { $_.azureActiveDirectoryDeviceId -eq $Device.Id } |
+        Where-Object {
+            $_.azureActiveDirectoryDeviceId -eq $Device.DeviceId
+        } |
         Select-Object -First 1
- 
-    $Device | Add-Member -MemberType NoteProperty -Name "HasAutoPilot" -Value ($null -ne $AutoPilotMatch)
+
+    $Device | Add-Member -MemberType NoteProperty `
+        -Name "HasAutoPilot" `
+        -Value ($null -ne $AutoPilotMatch) -Force
+
+    $Device | Add-Member -MemberType NoteProperty `
+        -Name "AutoPilotId" `
+        -Value $AutoPilotMatch.Id -Force
 }
 
-#Adds "AutoPilotId" as a header
-foreach ($Device in $Devices) {
-    $AutoPilotId = $AutoPilotDevices |
-        Where-Object { $_.azureActiveDirectoryDeviceId -eq $Device.Id } |
-        Select-Object -First 1 -ExpandProperty Id
- 
-    $Device | Add-Member -MemberType NoteProperty -Name "AutoPilotId" -Value $AutoPilotId
+Write-Host "Gathering BitLocker keys and LAPs credentials"
+
+$stalewindowsdeviceinfo = $staledeviceinfo | Where-Object {
+    $_.OperatingSystem -eq "Windows"
 }
 
+$deviceRecoveryKeys = [System.Collections.Generic.List[object]]::new()
+$lapsCredentials    = [System.Collections.Generic.List[object]]::new()
 
-# Prepare BitLocker recovery key output
+# Export BitLocker keys and LAPS credentials
+foreach ($Device in $stalewindowsdeviceinfo) {
 
-$deviceRecoveryKeys = @()
+    $DeviceName = $Device.DisplayName
+    $DeviceId   = $Device.DeviceId
 
-# Export BitLocker recovery keys
+# ==========================================
+# BITLOCKER RECOVERY KEYS
+# ==========================================
 
-foreach ($Device in $Devices) {
+    try {
 
-    $recoveryKeys = Get-MgInformationProtectionBitlockerRecoveryKey `
-        -Filter "deviceId eq '$($Device.DeviceId)'"
+        $RecoveryKeys = Get-MgInformationProtectionBitlockerRecoveryKey `
+            -Filter "deviceId eq '$DeviceId'" `
+            -ErrorAction Stop
 
-    if ($recoveryKeys) {
+        if ($RecoveryKeys) {
 
-        foreach ($key in $recoveryKeys) {
+            foreach ($Key in $RecoveryKeys) {
 
-            $deviceRecoveryKeys += [PSCustomObject]@{
-                DeviceName    = $Device.DisplayName
-                DeviceId      = $Device.DeviceId
-                RecoveryKeyId = $key.Id
-                RecoveryKey   = (
-                    Get-MgInformationProtectionBitlockerRecoveryKey `
-                        -BitlockerRecoveryKeyId $key.Id `
-                        -Property key
-                ).Key
+                $RecoveryKeyValue = Get-MgInformationProtectionBitlockerRecoveryKey `
+                    -BitlockerRecoveryKeyId $Key.Id `
+                    -Property Key `
+                    -ErrorAction Stop
+
+                $deviceRecoveryKeys.Add(
+                    [PSCustomObject]@{
+                        DeviceName    = $DeviceName
+                        DeviceId      = $DeviceId
+                        RecoveryKeyId = $Key.Id
+                        RecoveryKey   = $RecoveryKeyValue.Key
+                    }
+                )
             }
         }
+        else {
 
-    }
-    else {
-
-        $deviceRecoveryKeys += [PSCustomObject]@{
-            DeviceName    = $Device.DisplayName
-            DeviceId      = $Device.DeviceId
-            RecoveryKeyId = "NoKeyFound"
-            RecoveryKey   = "NoKeyFound"
+            $deviceRecoveryKeys.Add(
+                [PSCustomObject]@{
+                    DeviceName    = $DeviceName
+                    DeviceId      = $DeviceId
+                    RecoveryKeyId = "NoKeyFound"
+                    RecoveryKey   = "NoKeyFound"
+                }
+            )
         }
     }
-}
+    catch {
 
-# Export the device recovery keys to a CSV file
-$outputFilePath = Join-Path $PSScriptRoot "DeviceRecoveryKeys.csv"
+        Write-Warning "BitLocker retrieval failed for $DeviceName : $_"
 
-$deviceRecoveryKeys |
-    Export-Csv -Path $outputFilePath -NoTypeInformation -Encoding utf8
-	
-# Prepare LAPS credential output
-$LapsCredentials = @()
+        $deviceRecoveryKeys.Add(
+            [PSCustomObject]@{
+                DeviceName    = $DeviceName
+                DeviceId      = $DeviceId
+                RecoveryKeyId = "RetrievalFailed"
+                RecoveryKey   = "RetrievalFailed"
+            }
+        )
+    }
 
-# Retrieve LAPS credential output
 
-foreach ($Device in $Devices) {
+# ==========================================
+# WINDOWS LAPS CREDENTIALS
+# ==========================================
 
-    $Laps = Get-LapsAADPassword `
-        -DeviceIds $Device.Id `
-        -IncludePasswords `
-        -AsPlainText `
-        -ErrorAction Stop
+    try {
 
-    if ($Laps) {
+        $Laps = Get-MgBetaDirectoryDeviceLocalCredential `
+            -DeviceLocalCredentialInfoId $DeviceId `
+            -Property Credentials `
+            -ErrorAction Stop
 
-         foreach ($Credential in $Laps) {
+        if ($Laps.Credentials) {
 
-            $LapsCredentials += [PSCustomObject]@{
-                DeviceName     = $Device.DisplayName
-                DeviceId       = $Device.DeviceId
-                LocalAdminUser = $Credential.AccountName
-                Password       = $Credential.Password
+            foreach ($Credential in $Laps.Credentials) {
+
+                $PasswordBytes = [Convert]::FromBase64String(
+                    $Credential.PasswordBase64
+                )
+
+                # Detect UTF-16LE vs UTF-8 encoding
+                if (
+                    $PasswordBytes.Length -ge 2 -and
+                    $PasswordBytes[1] -eq 0
+                ) {
+                    $Password = [Text.Encoding]::Unicode.GetString(
+                        $PasswordBytes
+                    )
+                }
+                else {
+                    $Password = [Text.Encoding]::UTF8.GetString(
+                        $PasswordBytes
+                    )
+                }
+
+                $lapsCredentials.Add(
+                    [PSCustomObject]@{
+                        DeviceName     = $DeviceName
+                        DeviceId       = $DeviceId
+                        LocalAdminUser = $Credential.AccountName
+                        Password       = $Password
+                        BackupDateTime = $Credential.BackupDateTime
+                    }
+                )
             }
         }
+        else {
 
-    }
-    else {
-
-        $LapsCredentials += [PSCustomObject]@{
-            DeviceName     = $Device.DisplayName
-            DeviceId       = $Device.DeviceId
-            LocalAdminUser = "NoAccountFound"
-            Password       = "NoPasswordFound"
+            $lapsCredentials.Add(
+                [PSCustomObject]@{
+                    DeviceName     = $DeviceName
+                    DeviceId       = $DeviceId
+                    LocalAdminUser = "NoAccountFound"
+                    Password       = "NoPasswordFound"
+                    BackupDateTime = $null
+                }
+            )
         }
     }
-}
+    catch {
 
-# Export the device LAPS credentials to a CSV file
-$outputFilePath = Join-Path $PSScriptRoot "Credentials.csv"
+        Write-Warning "LAPS retrieval failed for $DeviceName : $_"
 
-$LapsCredentials |
-    Export-Csv -Path $outputFilePath -NoTypeInformation -Encoding utf8
-
-# Disable stale devices
-$Disable = @{
-    accountEnabled = $false
-}
-
-# Disables/Deletes stale devices based on TrustType
-foreach ($Device in $Devices) {
-	
-	if ($Device.TrustType -eq "AzureAD" -and $Device.HasAutoPilot -eq $true ) {
-
-        Write-Host "Deleting $($Device.DisplayName) [$($Device.Id)] from AutoPilot"
-        
-        Remove-AutopilotDevice -Id $Device.AutoPilotId
-
-        Write-Host "Disabling $($Device.DisplayName) [$($Device.Id)]" 
-
-		Update-MgDevice `
-			-DeviceId $Device.Id `
-			-BodyParameter $Disable `
-		
-		Write-Host "Deleting $($Device.DisplayName) [$($Device.Id)]"
-
-        Remove-MgDevice -DeviceId $Device.Id
-	}
-    elseIf ($Device.TrustType -eq "AzureAD" -and $Device.HasAutoPilot -eq $false){
-        Write-Host "Disabling $($Device.DisplayName) [$($Device.Id)]" 
-
-		Update-MgDevice `
-			-DeviceId $Device.Id `
-			-BodyParameter $Disable `
-		
-		Write-Host "Deleting $($Device.DisplayName) [$($Device.Id)]"
-
-        Remove-MgDevice -DeviceId $Device.Id
+        $lapsCredentials.Add(
+            [PSCustomObject]@{
+                DeviceName     = $DeviceName
+                DeviceId       = $DeviceId
+                LocalAdminUser = "RetrievalFailed"
+                Password       = "RetrievalFailed"
+                BackupDateTime = $null
+            }
+        )
     }
-	elseif ($Device.TrustType -eq "ServerAD" -or $Device.TrustType -eq "Workplace") {
-		
-		Write-Host "Deleting $($Device.DisplayName) [$($Device.Id)]"
-		
-		Remove-MgDevice -DeviceId $Device.Id
-	}		
 }
+
+Write-Host "Exporting CSVs to a blob"
+
+$csvdevicecontent = (
+    $staledeviceinfo | ConvertTo-Csv -NoTypeInformation
+) -join [Environment]::NewLine
+
+$csvbitlockercontent = (
+    $deviceRecoveryKeys | ConvertTo-Csv -NoTypeInformation
+) -join [Environment]::NewLine
+
+$csvlapscontent = (
+    $LapsCredentials | ConvertTo-Csv -NoTypeInformation
+) -join [Environment]::NewLine
+
+# Send info to needed blob
+Push-OutputBinding -Name ExportStaleDevices -Value $csvdevicecontent
+
+Push-OutputBinding -Name BitLockerKeys -Value $csvbitlockercontent
+
+Push-OutputBinding -Name LAPS -Value $csvlapscontent
+
+Write-Host "Files were exported"
