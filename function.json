@@ -1,0 +1,31 @@
+{
+  "bindings": [
+    {
+      "name": "myTimer",
+      "type": "timerTrigger",
+      "direction": "in",
+      "schedule": "0 0 5 1-7 1,4,7,10 0"
+    },
+    {
+      "name": "ExportStaleDevices",
+      "type": "blob",
+      "path": "stale-devices/staledevices.csv",
+      "connection": "AzureWebJobsStorage",
+      "direction": "out"
+    },
+    {
+      "name": "BitLockerKeys",
+      "type": "blob",
+      "path": "stale-devices/BitLockerKeys.csv",
+      "connection": "AzureWebJobsStorage",
+      "direction": "out"
+    },
+    {
+      "name": "LAPS",
+      "type": "blob",
+      "path": "stale-devices/LAPS.csv",
+      "connection": "AzureWebJobsStorage",
+      "direction": "out"
+    }
+  ]
+}
